@@ -1,68 +1,339 @@
 import taichi as ti
+import numpy as np
+from scipy.sparse import coo_matrix
+from scipy.sparse.linalg import spsolve
+from PIL import Image
+
+ti.init(arch=ti.cpu)
 
 NUM_PARTICLES=40000
-
 GRID_LEN=100
 GRID_HEI=100
-GRID_SIZE=0.01
-NUM_GRIDS=10000
+GRID_SIZE=1.0/GRID_LEN
+NUM_GRIDS=GRID_LEN*GRID_HEI
+PARTICLES_PER_CELL=NUM_PARTICLES//NUM_GRIDS
+RHO0=1.0
+MASS=RHO0*GRID_SIZE*GRID_SIZE/PARTICLES_PER_CELL
+BETA=0.1
+ALPHA=0.95
+U0=1.0
+DT=0.01
+LIC_RES=800
+LIC_STEPS=20
+LIC_STEP=1.0/LIC_RES
+PI=3.141592653589793
 
-dt=ti.field(dtype=ti.f32,shape=())
+rho_avg=ti.field(dtype=ti.f32,shape=())
 particle_vel=ti.Vector.field(2,dtype=ti.f32,shape=NUM_PARTICLES)
 particle_pos=ti.Vector.field(2,dtype=ti.f32,shape=NUM_PARTICLES)
-particle_old_vel=ti.Vector.field(2,dtype=ti.f32,shape=NUM_PARTICLES)
+particle_vel_old=ti.Vector.field(2,dtype=ti.f32,shape=NUM_PARTICLES)
 grid_idx=ti.field(dtype=ti.i32,shape=NUM_PARTICLES)
 grid_rho=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
 grid_velx=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
 grid_vely=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
+grid_velx_old=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
+grid_vely_old=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
 grid_weightx=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
 grid_weighty=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
-grid_pos=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
+grid_pos=ti.Vector.field(2,dtype=ti.f32,shape=NUM_GRIDS)
 grid_pressure=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
-grid_weight=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
+grid_div_v=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
+lic_noise=ti.field(dtype=ti.f32,shape=(LIC_RES,LIC_RES))
+lic_image=ti.Vector.field(3,dtype=ti.f32,shape=(LIC_RES,LIC_RES))
 
 @ti.func
 def kernel_func(r):
     r=abs(r)
-    ret=0
+    ret=0.0
     if r<0.5:
         ret=0.75-r*r
     elif r<1.5:
         ret=0.5*(1.5-r)*(1.5-r)
     return ret
 
+@ti.func
+def wrap_pos(p):
+    ret=p
+    if ret[0]<0.0:
+        ret[0]+=1.0
+    if ret[0]>=1.0:
+        ret[0]-=1.0
+    if ret[1]<0.0:
+        ret[1]+=1.0
+    if ret[1]>=1.0:
+        ret[1]-=1.0
+    return ret
+
+@ti.func
+def grid_id(x,y):
+    return ((y+GRID_HEI)%GRID_HEI)*GRID_LEN+(x+GRID_LEN)%GRID_LEN
+
+@ti.func
+def velocity_exact(p):
+    x=2.0*PI*p[0]
+    y=2.0*PI*p[1]
+    return U0*ti.Vector([ti.sin(x)*ti.cos(y),-ti.cos(x)*ti.sin(y)])
+
+@ti.func
+def pressure_exact(p):
+    x=2.0*PI*p[0]
+    y=2.0*PI*p[1]
+    return -RHO0*U0*U0*0.25*(ti.cos(2.0*x)+ti.cos(2.0*y))
+
 @ti.kernel
-def update_pos():
+def init():
+    rho_avg[None]=RHO0
+    for y,x in ti.ndrange(GRID_HEI,GRID_LEN):
+        idx=x+y*GRID_LEN
+        p=ti.Vector([(x+0.5)*GRID_SIZE,(y+0.5)*GRID_SIZE])
+        grid_pos[idx]=p
+        grid_pressure[idx]=pressure_exact(p)
+        grid_rho[idx]=RHO0
+        grid_velx[idx]=velocity_exact(p+ti.Vector([0.5*GRID_SIZE,0.0]))[0]
+        grid_vely[idx]=velocity_exact(p+ti.Vector([0.0,0.5*GRID_SIZE]))[1]
+        grid_velx_old[idx]=grid_velx[idx]
+        grid_vely_old[idx]=grid_vely[idx]
+    for i,j in ti.ndrange(LIC_RES,LIC_RES):
+        lic_noise[i,j]=ti.random(ti.f32)
+        lic_image[i,j]=ti.Vector([0.0,0.0,0.0])
     for i in range(NUM_PARTICLES):
-        particle_pos[i]+=particle_vel[i]*dt
-        if particle_pos[i][0]<0:
-            particle_pos[i][0]+=1.0
-        if particle_pos[i][0]>1.0:
-            particle_pos[i][0]-=1.0
-        if particle_pos[i][1]<0:
-            particle_pos[i][1]+=1.0
-        if particle_pos[i][1]>1.0:
-            particle_pos[i][1]-=1.0
-        grid_idx[i]=int(particle_pos[i][1]/GRID_SIZE)*GRID_LEN+\
-                    int(particle_pos[i][0]/GRID_SIZE)
+        cell=i//PARTICLES_PER_CELL
+        sub=i%PARTICLES_PER_CELL
+        cx=cell%GRID_LEN
+        cy=cell//GRID_LEN
+        sx=sub%2
+        sy=sub//2
+        p=ti.Vector([(cx+(sx+0.5)*0.5)*GRID_SIZE,(cy+(sy+0.5)*0.5)*GRID_SIZE])
+        particle_pos[i]=p
+        particle_vel[i]=velocity_exact(p)
+        particle_vel_old[i]=particle_vel[i]
+        grid_idx[i]=cy*GRID_LEN+cx
+
+@ti.kernel
+def update_pos(dt:ti.f32):
+    for i in range(NUM_PARTICLES):
+        p=wrap_pos(particle_pos[i]+particle_vel[i]*dt)
+        particle_pos[i]=p
+        ix=int(p[0]/GRID_SIZE)%GRID_LEN
+        iy=int(p[1]/GRID_SIZE)%GRID_HEI
+        grid_idx[i]=iy*GRID_LEN+ix
 
 @ti.kernel
 def P2G():
+    rho_avg[None]=0.0
     for i in range(NUM_GRIDS):
         grid_velx[i]=0.0
         grid_vely[i]=0.0
+        grid_weightx[i]=0.0
+        grid_weighty[i]=0.0
+        grid_rho[i]=0.0
     for i in range(NUM_PARTICLES):
         ix,iy=grid_idx[i]%GRID_LEN,grid_idx[i]//GRID_LEN
         for ox,oy in ti.ndrange((-1,2),(-1,2)):
             nx=(ix+ox+GRID_LEN)%GRID_LEN
             ny=(iy+oy+GRID_HEI)%GRID_HEI
             idx=nx+ny*GRID_LEN
-            r1=(grid_pos[idx]+ti.Vector([0.5*GRID_SIZE,0.0]))/GRID_SIZE
-            r2=(grid_pos[idx]+ti.Vector([0.0,0.5*GRID_SIZE]))/GRID_SIZE
-            grid_velx[idx]+=kernel_func(r1[0])*kernel_func(r1[1])*particle_vel[i][0]
-            grid_vely[idx]+=kernel_func(r2[0])*kernel_func(r2[1])*particle_vel[i][1]
-            grid_weightx[idx]+=kernel_func(r1[0])*kernel_func(r1[1])
-            grid_weighty[idx]+=kernel_func(r2[0])*kernel_func(r2[1])
+            r=(grid_pos[idx]-particle_pos[i])/GRID_SIZE
+            r1=(grid_pos[idx]+ti.Vector([0.5*GRID_SIZE,0.0])-particle_pos[i])/GRID_SIZE
+            r2=(grid_pos[idx]+ti.Vector([0.0,0.5*GRID_SIZE])-particle_pos[i])/GRID_SIZE
+            w=kernel_func(r[0])*kernel_func(r[1])
+            w1=kernel_func(r1[0])*kernel_func(r1[1])
+            w2=kernel_func(r2[0])*kernel_func(r2[1])
+            grid_velx[idx]+=w1*particle_vel[i][0]
+            grid_vely[idx]+=w2*particle_vel[i][1]
+            grid_weightx[idx]+=w1
+            grid_weighty[idx]+=w2
+            grid_rho[idx]+=MASS*w/(GRID_SIZE*GRID_SIZE)
     for i in range(NUM_GRIDS):
-        grid_velx[i]/=grid_weightx[i]
-        grid_vely[i]/=grid_weighty[i]
+        rho_avg[None]+=grid_rho[i]
+        if grid_weightx[i]>0.0:
+            grid_velx[i]/=grid_weightx[i]
+        if grid_weighty[i]>0.0:
+            grid_vely[i]/=grid_weighty[i]
+        grid_velx_old[i]=grid_velx[i]
+        grid_vely_old[i]=grid_vely[i]
+    rho_avg[None]/=NUM_GRIDS
+    for i in range(NUM_GRIDS):
+        x=i%GRID_LEN
+        y=i//GRID_LEN
+        left=grid_id(x-1,y)
+        down=grid_id(x,y-1)
+        grid_div_v[i]=(grid_velx[i]-grid_velx[left]+grid_vely[i]-grid_vely[down])/GRID_SIZE
+
+def solve_pressure(dt):
+    rho=grid_rho.to_numpy()
+    div_v=grid_div_v.to_numpy()
+    rho0=float(rho_avg[None])
+    rows=[]
+    cols=[]
+    data=[]
+    b=np.zeros(NUM_GRIDS,dtype=np.float32)
+    for i in range(NUM_GRIDS-1):
+        x=i%GRID_LEN
+        y=i//GRID_LEN
+        left=y*GRID_LEN+(x-1+GRID_LEN)%GRID_LEN
+        right=y*GRID_LEN+(x+1)%GRID_LEN
+        down=((y-1+GRID_HEI)%GRID_HEI)*GRID_LEN+x
+        up=((y+1)%GRID_HEI)*GRID_LEN+x
+        rows+=[i,i,i,i,i]
+        cols+=[i,left,right,down,up]
+        data+=[-4.0,1.0,1.0,1.0,1.0]
+        b[i]=GRID_SIZE*GRID_SIZE*(-BETA*(rho[i]-rho0)/(dt*dt)+rho0*div_v[i]/dt)
+    rows.append(NUM_GRIDS-1)
+    cols.append(NUM_GRIDS-1)
+    data.append(1.0)
+    b[NUM_GRIDS-1]=0.0
+    A=coo_matrix((data,(rows,cols)),shape=(NUM_GRIDS,NUM_GRIDS)).tocsr()
+    pressure=spsolve(A,b).astype(np.float32)
+    grid_pressure.from_numpy(pressure)
+
+@ti.kernel
+def update_grid_velocity(dt:ti.f32):
+    rho0=ti.max(rho_avg[None],1e-6)
+    for i in range(NUM_GRIDS):
+        x=i%GRID_LEN
+        y=i//GRID_LEN
+        right=grid_id(x+1,y)
+        up=grid_id(x,y+1)
+        grid_velx[i]-=dt*(grid_pressure[right]-grid_pressure[i])/(rho0*GRID_SIZE)
+        grid_vely[i]-=dt*(grid_pressure[up]-grid_pressure[i])/(rho0*GRID_SIZE)
+
+@ti.kernel
+def G2P(dt:ti.f32):
+    for i in range(NUM_PARTICLES):
+        ix,iy=grid_idx[i]%GRID_LEN,grid_idx[i]//GRID_LEN
+        pic_w_x=0.0
+        pic_w_y=0.0
+        flip_w_x=0.0
+        flip_w_y=0.0
+        pic_vel=ti.Vector([0.0,0.0])
+        flip_delta=ti.Vector([0.0,0.0])
+        for ox,oy in ti.ndrange((-1,2),(-1,2)):
+            nx=(ix+ox+GRID_LEN)%GRID_LEN
+            ny=(iy+oy+GRID_HEI)%GRID_HEI
+            idx=nx+ny*GRID_LEN
+            r1=(grid_pos[idx]+ti.Vector([0.5*GRID_SIZE,0.0])-particle_pos[i])/GRID_SIZE
+            r2=(grid_pos[idx]+ti.Vector([0.0,0.5*GRID_SIZE])-particle_pos[i])/GRID_SIZE
+            w1=kernel_func(r1[0])*kernel_func(r1[1])
+            w2=kernel_func(r2[0])*kernel_func(r2[1])
+            pic_vel[0]+=w1*grid_velx[idx]
+            pic_vel[1]+=w2*grid_vely[idx]
+            flip_delta[0]+=w1*(grid_velx[idx]-grid_velx_old[idx])
+            flip_delta[1]+=w2*(grid_vely[idx]-grid_vely_old[idx])
+            pic_w_x+=w1
+            pic_w_y+=w2
+            flip_w_x+=w1
+            flip_w_y+=w2
+        old_vel=particle_vel[i]
+        flip_vel=old_vel
+        if pic_w_x>0.0:
+            pic_vel[0]/=pic_w_x
+        else:
+            pic_vel[0]=old_vel[0]
+        if pic_w_y>0.0:
+            pic_vel[1]/=pic_w_y
+        else:
+            pic_vel[1]=old_vel[1]
+        if flip_w_x>0.0:
+            flip_vel[0]=old_vel[0]+flip_delta[0]/flip_w_x
+        if flip_w_y>0.0:
+            flip_vel[1]=old_vel[1]+flip_delta[1]/flip_w_y
+        particle_vel_old[i]=old_vel
+        particle_vel[i]=(1.0-ALPHA)*pic_vel+ALPHA*flip_vel
+
+@ti.func
+def sample_noise(p):
+    q=wrap_pos(p)
+    x=q[0]*LIC_RES-0.5
+    y=q[1]*LIC_RES-0.5
+    ix=ti.floor(x,ti.i32)
+    iy=ti.floor(y,ti.i32)
+    fx=x-ix
+    fy=y-iy
+    i0=(ix+LIC_RES)%LIC_RES
+    j0=(iy+LIC_RES)%LIC_RES
+    i1=(ix+1+LIC_RES)%LIC_RES
+    j1=(iy+1+LIC_RES)%LIC_RES
+    a=lic_noise[i0,j0]*(1.0-fx)+lic_noise[i1,j0]*fx
+    b=lic_noise[i0,j1]*(1.0-fx)+lic_noise[i1,j1]*fx
+    return a*(1.0-fy)+b*fy
+
+@ti.func
+def sample_scalar(f:ti.template(),p):
+    q=wrap_pos(p)
+    x=q[0]*GRID_LEN-0.5
+    y=q[1]*GRID_HEI-0.5
+    ix=ti.floor(x,ti.i32)
+    iy=ti.floor(y,ti.i32)
+    fx=x-ix
+    fy=y-iy
+    i00=grid_id(ix,iy)
+    i10=grid_id(ix+1,iy)
+    i01=grid_id(ix,iy+1)
+    i11=grid_id(ix+1,iy+1)
+    a=f[i00]*(1.0-fx)+f[i10]*fx
+    b=f[i01]*(1.0-fx)+f[i11]*fx
+    return a*(1.0-fy)+b*fy
+
+@ti.func
+def sample_velocity(p):
+    return ti.Vector([sample_scalar(grid_velx,p),sample_scalar(grid_vely,p)])
+
+@ti.kernel
+def render_lic():
+    for i,j in ti.ndrange(LIC_RES,LIC_RES):
+        base=ti.Vector([(i+0.5)/LIC_RES,(j+0.5)/LIC_RES])
+        acc=sample_noise(base)
+        cnt=1.0
+        for d in ti.static(range(2)):
+            sign=1.0
+            if d==0:
+                sign=-1.0
+            p=base
+            for _ in range(LIC_STEPS):
+                v=sample_velocity(p)
+                n=v.norm()
+                if n>1e-6:
+                    p=wrap_pos(p+sign*LIC_STEP*v/n)
+                    acc+=sample_noise(p)
+                    cnt+=1.0
+        c=acc/cnt
+        lic_image[i,j]=ti.Vector([c,c,c])
+
+def load_noise_texture(path='noise.png'):
+    img=Image.open(path).convert('F')
+    if img.size!=(LIC_RES,LIC_RES):
+        resample=getattr(Image,'Resampling',Image).BILINEAR
+        img=img.resize((LIC_RES,LIC_RES),resample)
+    noise=np.asarray(img,dtype=np.float32)
+    maxv=float(noise.max())
+    minv=float(noise.min())
+    if maxv>minv:
+        noise=(noise-minv)/(maxv-minv)
+    else:
+        noise.fill(0.5)
+    lic_noise.from_numpy(noise)
+
+def simulation_substep(dt):
+    P2G()
+    solve_pressure(dt)
+    update_grid_velocity(dt)
+    G2P(dt)
+    update_pos(dt)
+
+def main():
+    init()
+    load_noise_texture()
+    gui=ti.GUI('liquid_experiment',(LIC_RES,LIC_RES))
+    frame=0
+    while gui.running:
+        for _ in range(2):
+            simulation_substep(DT)
+        render_lic()
+        gui.set_image(lic_image)
+        gui.text(f'frame {frame}',pos=(0.02,0.96),color=0xFFFFFF)
+        gui.show()
+        frame+=1
+
+if __name__=='__main__':
+    main()

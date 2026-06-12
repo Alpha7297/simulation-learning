@@ -31,3 +31,5 @@ $$
 u=u_0\mathrm{e}^{-2\nu t}(\sin{x}\cos{y},-\cos{x}\sin{y})\\
 p=-\frac{\rho_0 u_0^2}{4}(\cos{2x}+\cos{2y})e^{-2\nu t}
 $$
+
+可视化使用LIC方法
