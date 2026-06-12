@@ -1,57 +1,9 @@
-# simulation-learning
+## liquid_experiment
 
-This repository keeps the Simulation course projects in separate branches.
+本项目对FLIP PIC APIC和IDP方法进行一个综合性实验
 
-## Branches
+包括两个实验
 
-| branch | topic |
-| --- | --- |
-| `rigidbody` | rigid body simulation |
-| `liquid` | FLIP/SPH liquid simulation |
-| `FEM` | FEM elastomer simulation |
-| `MPM` | MPM elastomer simulation |
+1.压力和粘滞驱动的稳定层流
 
-## Environment
-
-The shared Conda environment is defined in [`environments.yml`](environments.yml).
-
-Version sources checked from the branches:
-
-- `python=3.11.15`
-- `taichi==1.7.4`
-- `numpy==2.3.1`
-- `scipy`
-
-Create the environment:
-
-```powershell
-conda env create -f environments.yml
-conda activate taichi-learning
-```
-
-## Usage
-
-Check out the branch you need,then run its scripts.
-
-```powershell
-git checkout rigidbody
-python check_version.py
-```
-
-```powershell
-git checkout liquid
-python FLIP.py
-python SPH.py
-```
-
-```sh
-git checkout FEM
-make explicit
-make implicit
-make experiment
-```
-
-```powershell
-git checkout MPM
-python simulate.py
-```
+2.中心势场下的稳定环流
