@@ -10,6 +10,7 @@ This repository keeps the Simulation course projects in separate branches.
 | `liquid` | FLIP/SPH liquid simulation |
 | `FEM` | FEM elastomer simulation |
 | `MPM` | MPM elastomer simulation |
+| `liquid_simulation` | FLIP/PIC/APIC experiment |
 
 ## Environment
 
@@ -54,4 +55,8 @@ make experiment
 ```powershell
 git checkout MPM
 python simulate.py
+```
+
+```powershell
+git checkout liquid_simulation
 ```
