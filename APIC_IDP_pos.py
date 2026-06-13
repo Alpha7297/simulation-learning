@@ -14,17 +14,24 @@ NUM_GRIDS=GRID_LEN*GRID_HEI
 PARTICLES_PER_CELL=NUM_PARTICLES//NUM_GRIDS
 RHO0=1.0
 MASS=RHO0*GRID_SIZE*GRID_SIZE/PARTICLES_PER_CELL
-BETA=0.1
-ALPHA=0.95
+BETA=0.2
 U0=1.0
-DT=0.01
+DT=0.1
+MU=0.001
+SUBSTEP=10
+IDP_ITER=1
 LIC_RES=800
-LIC_STEPS=20
+LIC_STEPS=10
 LIC_STEP=1.0/LIC_RES
 PI=3.141592653589793
 
+amp=ti.field(dtype=ti.f32,shape=())
+residual=ti.field(dtype=ti.f32,shape=())
 rho_avg=ti.field(dtype=ti.f32,shape=())
+grid_rho_L2=ti.field(dtype=ti.f32,shape=())
 particle_vel=ti.Vector.field(2,dtype=ti.f32,shape=NUM_PARTICLES)
+particle_C=ti.Matrix.field(2,2,dtype=ti.f32,shape=NUM_PARTICLES)
+particle_exact_vel=ti.Vector.field(2,dtype=ti.f32,shape=NUM_PARTICLES)
 particle_pos=ti.Vector.field(2,dtype=ti.f32,shape=NUM_PARTICLES)
 particle_vel_old=ti.Vector.field(2,dtype=ti.f32,shape=NUM_PARTICLES)
 grid_idx=ti.field(dtype=ti.i32,shape=NUM_PARTICLES)
@@ -37,9 +44,11 @@ grid_weightx=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
 grid_weighty=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
 grid_pos=ti.Vector.field(2,dtype=ti.f32,shape=NUM_GRIDS)
 grid_pressure=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
+grid_phi_grad=ti.Vector.field(2,dtype=ti.f32,shape=NUM_GRIDS)
 grid_div_v=ti.field(dtype=ti.f32,shape=NUM_GRIDS)
 lic_noise=ti.field(dtype=ti.f32,shape=(LIC_RES,LIC_RES))
 lic_image=ti.Vector.field(3,dtype=ti.f32,shape=(LIC_RES,LIC_RES))
+L2=ti.field(dtype=ti.f32,shape=())
 
 @ti.func
 def kernel_func(r):
@@ -50,6 +59,19 @@ def kernel_func(r):
     elif r<1.5:
         ret=0.5*(1.5-r)*(1.5-r)
     return ret
+
+@ti.func
+def periodic_diff(a,b):
+    d=a-b
+    if d[0]>0.5:
+        d[0]-=1.0
+    if d[0]<-0.5:
+        d[0]+=1.0
+    if d[1]>0.5:
+        d[1]-=1.0
+    if d[1]<-0.5:
+        d[1]+=1.0
+    return d
 
 @ti.func
 def wrap_pos(p):
@@ -73,6 +95,12 @@ def velocity_exact(p):
     x=2.0*PI*p[0]
     y=2.0*PI*p[1]
     return U0*ti.Vector([ti.sin(x)*ti.cos(y),-ti.cos(x)*ti.sin(y)])
+
+@ti.func
+def velocity_grad_exact(p):
+    x=2.0*PI*p[0]
+    y=2.0*PI*p[1]
+    return U0*2.0*PI*ti.Matrix([[ti.cos(x)*ti.cos(y),-ti.sin(x)*ti.sin(y)],[ti.sin(x)*ti.sin(y),-ti.cos(x)*ti.cos(y)]])
 
 @ti.func
 def pressure_exact(p):
@@ -106,6 +134,7 @@ def init():
         p=ti.Vector([(cx+(sx+0.5)*0.5)*GRID_SIZE,(cy+(sy+0.5)*0.5)*GRID_SIZE])
         particle_pos[i]=p
         particle_vel[i]=velocity_exact(p)
+        particle_C[i]=velocity_grad_exact(p)
         particle_vel_old[i]=particle_vel[i]
         grid_idx[i]=cy*GRID_LEN+cx
 
@@ -121,6 +150,7 @@ def update_pos(dt:ti.f32):
 @ti.kernel
 def P2G():
     rho_avg[None]=0.0
+    rho_l2=0.0
     for i in range(NUM_GRIDS):
         grid_velx[i]=0.0
         grid_vely[i]=0.0
@@ -129,23 +159,26 @@ def P2G():
         grid_rho[i]=0.0
     for i in range(NUM_PARTICLES):
         ix,iy=grid_idx[i]%GRID_LEN,grid_idx[i]//GRID_LEN
-        for ox,oy in ti.ndrange((-1,2),(-1,2)):
+        for ox,oy in ti.ndrange((-2,3),(-2,3)):
             nx=(ix+ox+GRID_LEN)%GRID_LEN
             ny=(iy+oy+GRID_HEI)%GRID_HEI
             idx=nx+ny*GRID_LEN
-            r=(grid_pos[idx]-particle_pos[i])/GRID_SIZE
-            r1=(grid_pos[idx]+ti.Vector([0.5*GRID_SIZE,0.0])-particle_pos[i])/GRID_SIZE
-            r2=(grid_pos[idx]+ti.Vector([0.0,0.5*GRID_SIZE])-particle_pos[i])/GRID_SIZE
+            r=periodic_diff(grid_pos[idx],particle_pos[i])/GRID_SIZE
+            r1=periodic_diff(grid_pos[idx]+ti.Vector([0.5*GRID_SIZE,0.0]),particle_pos[i])/GRID_SIZE
+            r2=periodic_diff(grid_pos[idx]+ti.Vector([0.0,0.5*GRID_SIZE]),particle_pos[i])/GRID_SIZE
             w=kernel_func(r[0])*kernel_func(r[1])
             w1=kernel_func(r1[0])*kernel_func(r1[1])
             w2=kernel_func(r2[0])*kernel_func(r2[1])
-            grid_velx[idx]+=w1*particle_vel[i][0]
-            grid_vely[idx]+=w2*particle_vel[i][1]
+            affine1=particle_vel[i]+particle_C[i]@periodic_diff(grid_pos[idx]+ti.Vector([0.5*GRID_SIZE,0.0]),particle_pos[i])
+            affine2=particle_vel[i]+particle_C[i]@periodic_diff(grid_pos[idx]+ti.Vector([0.0,0.5*GRID_SIZE]),particle_pos[i])
+            grid_velx[idx]+=w1*affine1[0]
+            grid_vely[idx]+=w2*affine2[1]
             grid_weightx[idx]+=w1
             grid_weighty[idx]+=w2
             grid_rho[idx]+=MASS*w/(GRID_SIZE*GRID_SIZE)
     for i in range(NUM_GRIDS):
         rho_avg[None]+=grid_rho[i]
+        rho_l2+=(grid_rho[i]-RHO0)**2
         if grid_weightx[i]>0.0:
             grid_velx[i]/=grid_weightx[i]
         if grid_weighty[i]>0.0:
@@ -153,6 +186,30 @@ def P2G():
         grid_velx_old[i]=grid_velx[i]
         grid_vely_old[i]=grid_vely[i]
     rho_avg[None]/=NUM_GRIDS
+    grid_rho_L2[None]=ti.sqrt(rho_l2/(NUM_GRIDS*RHO0*RHO0))
+    for i in range(NUM_GRIDS):
+        x=i%GRID_LEN
+        y=i//GRID_LEN
+        left=grid_id(x-1,y)
+        down=grid_id(x,y-1)
+        grid_div_v[i]=(grid_velx[i]-grid_velx[left]+grid_vely[i]-grid_vely[down])/GRID_SIZE
+
+@ti.kernel
+def apply_viscosity(dt:ti.f32):
+    rho0=ti.max(rho_avg[None],1e-6)
+    nu=MU/rho0
+    inv_h2=1.0/(GRID_SIZE*GRID_SIZE)
+    for i in range(NUM_GRIDS):
+        x=i%GRID_LEN
+        y=i//GRID_LEN
+        left=grid_id(x-1,y)
+        right=grid_id(x+1,y)
+        down=grid_id(x,y-1)
+        up=grid_id(x,y+1)
+        lapx=(grid_velx_old[left]+grid_velx_old[right]+grid_velx_old[down]+grid_velx_old[up]-4.0*grid_velx_old[i])*inv_h2
+        lapy=(grid_vely_old[left]+grid_vely_old[right]+grid_vely_old[down]+grid_vely_old[up]-4.0*grid_vely_old[i])*inv_h2
+        grid_velx[i]=grid_velx_old[i]+dt*nu*lapx
+        grid_vely[i]=grid_vely_old[i]+dt*nu*lapy
     for i in range(NUM_GRIDS):
         x=i%GRID_LEN
         y=i//GRID_LEN
@@ -161,7 +218,6 @@ def P2G():
         grid_div_v[i]=(grid_velx[i]-grid_velx[left]+grid_vely[i]-grid_vely[down])/GRID_SIZE
 
 def solve_pressure(dt):
-    rho=grid_rho.to_numpy()
     div_v=grid_div_v.to_numpy()
     rho0=float(rho_avg[None])
     rows=[]
@@ -178,7 +234,33 @@ def solve_pressure(dt):
         rows+=[i,i,i,i,i]
         cols+=[i,left,right,down,up]
         data+=[-4.0,1.0,1.0,1.0,1.0]
-        b[i]=GRID_SIZE*GRID_SIZE*(-BETA*(rho[i]-rho0)/(dt*dt)+rho0*div_v[i]/dt)
+        b[i]=GRID_SIZE*GRID_SIZE*rho0*div_v[i]/dt
+    rows.append(NUM_GRIDS-1)
+    cols.append(NUM_GRIDS-1)
+    data.append(1.0)
+    b[NUM_GRIDS-1]=0.0
+    A=coo_matrix((data,(rows,cols)),shape=(NUM_GRIDS,NUM_GRIDS)).tocsr()
+    pressure=spsolve(A,b).astype(np.float32)
+    grid_pressure.from_numpy(pressure)
+
+def solve_position_pressure():
+    rho=grid_rho.to_numpy()
+    rho0=float(rho_avg[None])
+    rows=[]
+    cols=[]
+    data=[]
+    b=np.zeros(NUM_GRIDS,dtype=np.float32)
+    for i in range(NUM_GRIDS-1):
+        x=i%GRID_LEN
+        y=i//GRID_LEN
+        left=y*GRID_LEN+(x-1+GRID_LEN)%GRID_LEN
+        right=y*GRID_LEN+(x+1)%GRID_LEN
+        down=((y-1+GRID_HEI)%GRID_HEI)*GRID_LEN+x
+        up=((y+1)%GRID_HEI)*GRID_LEN+x
+        rows+=[i,i,i,i,i]
+        cols+=[i,left,right,down,up]
+        data+=[-4.0,1.0,1.0,1.0,1.0]
+        b[i]=GRID_SIZE*GRID_SIZE*(rho[i]-rho0)
     rows.append(NUM_GRIDS-1)
     cols.append(NUM_GRIDS-1)
     data.append(1.0)
@@ -202,44 +284,40 @@ def update_grid_velocity(dt:ti.f32):
 def G2P(dt:ti.f32):
     for i in range(NUM_PARTICLES):
         ix,iy=grid_idx[i]%GRID_LEN,grid_idx[i]//GRID_LEN
-        pic_w_x=0.0
-        pic_w_y=0.0
-        flip_w_x=0.0
-        flip_w_y=0.0
-        pic_vel=ti.Vector([0.0,0.0])
-        flip_delta=ti.Vector([0.0,0.0])
-        for ox,oy in ti.ndrange((-1,2),(-1,2)):
+        wx_sum=0.0
+        wy_sum=0.0
+        new_vel=ti.Vector([0.0,0.0])
+        new_C=ti.Matrix([[0.0,0.0],[0.0,0.0]])
+        for ox,oy in ti.ndrange((-2,3),(-2,3)):
             nx=(ix+ox+GRID_LEN)%GRID_LEN
             ny=(iy+oy+GRID_HEI)%GRID_HEI
             idx=nx+ny*GRID_LEN
-            r1=(grid_pos[idx]+ti.Vector([0.5*GRID_SIZE,0.0])-particle_pos[i])/GRID_SIZE
-            r2=(grid_pos[idx]+ti.Vector([0.0,0.5*GRID_SIZE])-particle_pos[i])/GRID_SIZE
+            dx1=periodic_diff(grid_pos[idx]+ti.Vector([0.5*GRID_SIZE,0.0]),particle_pos[i])
+            dx2=periodic_diff(grid_pos[idx]+ti.Vector([0.0,0.5*GRID_SIZE]),particle_pos[i])
+            r1=dx1/GRID_SIZE
+            r2=dx2/GRID_SIZE
             w1=kernel_func(r1[0])*kernel_func(r1[1])
             w2=kernel_func(r2[0])*kernel_func(r2[1])
-            pic_vel[0]+=w1*grid_velx[idx]
-            pic_vel[1]+=w2*grid_vely[idx]
-            flip_delta[0]+=w1*(grid_velx[idx]-grid_velx_old[idx])
-            flip_delta[1]+=w2*(grid_vely[idx]-grid_vely_old[idx])
-            pic_w_x+=w1
-            pic_w_y+=w2
-            flip_w_x+=w1
-            flip_w_y+=w2
+            new_vel[0]+=w1*grid_velx[idx]
+            new_vel[1]+=w2*grid_vely[idx]
+            new_C[0,0]+=w1*grid_velx[idx]*dx1[0]
+            new_C[0,1]+=w1*grid_velx[idx]*dx1[1]
+            new_C[1,0]+=w2*grid_vely[idx]*dx2[0]
+            new_C[1,1]+=w2*grid_vely[idx]*dx2[1]
+            wx_sum+=w1
+            wy_sum+=w2
         old_vel=particle_vel[i]
-        flip_vel=old_vel
-        if pic_w_x>0.0:
-            pic_vel[0]/=pic_w_x
+        if wx_sum>0.0:
+            new_vel[0]/=wx_sum
         else:
-            pic_vel[0]=old_vel[0]
-        if pic_w_y>0.0:
-            pic_vel[1]/=pic_w_y
+            new_vel[0]=old_vel[0]
+        if wy_sum>0.0:
+            new_vel[1]/=wy_sum
         else:
-            pic_vel[1]=old_vel[1]
-        if flip_w_x>0.0:
-            flip_vel[0]=old_vel[0]+flip_delta[0]/flip_w_x
-        if flip_w_y>0.0:
-            flip_vel[1]=old_vel[1]+flip_delta[1]/flip_w_y
+            new_vel[1]=old_vel[1]
         particle_vel_old[i]=old_vel
-        particle_vel[i]=(1.0-ALPHA)*pic_vel+ALPHA*flip_vel
+        particle_vel[i]=new_vel
+        particle_C[i]=new_C*(4.0/(GRID_SIZE*GRID_SIZE))
 
 @ti.func
 def sample_noise(p):
@@ -280,6 +358,44 @@ def sample_velocity(p):
     return ti.Vector([sample_scalar(grid_velx,p),sample_scalar(grid_vely,p)])
 
 @ti.kernel
+def compute_position_gradient():
+    for i in range(NUM_GRIDS):
+        x=i%GRID_LEN
+        y=i//GRID_LEN
+        left=grid_id(x-1,y)
+        right=grid_id(x+1,y)
+        down=grid_id(x,y-1)
+        up=grid_id(x,y+1)
+        grid_phi_grad[i]=ti.Vector([
+            (grid_pressure[right]-grid_pressure[left])/(2.0*GRID_SIZE),
+            (grid_pressure[up]-grid_pressure[down])/(2.0*GRID_SIZE)
+        ])
+
+@ti.kernel
+def correct_particle_positions(beta:ti.f32):
+    rho0=ti.max(rho_avg[None],1e-6)
+    for i in range(NUM_PARTICLES):
+        p=particle_pos[i]
+        ix,iy=grid_idx[i]%GRID_LEN,grid_idx[i]//GRID_LEN
+        grad=ti.Vector([0.0,0.0])
+        weight=0.0
+        for ox,oy in ti.ndrange((-2,3),(-2,3)):
+            nx=(ix+ox+GRID_LEN)%GRID_LEN
+            ny=(iy+oy+GRID_HEI)%GRID_HEI
+            idx=nx+ny*GRID_LEN
+            r=periodic_diff(grid_pos[idx],p)/GRID_SIZE
+            w=kernel_func(r[0])*kernel_func(r[1])
+            grad+=w*grid_phi_grad[idx]
+            weight+=w
+        if weight>0.0:
+            grad/=weight
+        p=wrap_pos(p+beta*grad/rho0)
+        particle_pos[i]=p
+        ix=int(p[0]/GRID_SIZE)%GRID_LEN
+        iy=int(p[1]/GRID_SIZE)%GRID_HEI
+        grid_idx[i]=iy*GRID_LEN+ix
+
+@ti.kernel
 def render_lic():
     for i,j in ti.ndrange(LIC_RES,LIC_RES):
         base=ti.Vector([(i+0.5)/LIC_RES,(j+0.5)/LIC_RES])
@@ -314,26 +430,93 @@ def load_noise_texture(path='noise.png'):
         noise.fill(0.5)
     lic_noise.from_numpy(noise)
 
+def update_pos_idp(dt):
+    update_pos(dt)
+    for _ in range(IDP_ITER):
+        P2G()
+        solve_position_pressure()
+        compute_position_gradient()
+        correct_particle_positions(BETA)
+    P2G()
+
 def simulation_substep(dt):
     P2G()
+    apply_viscosity(dt)
     solve_pressure(dt)
     update_grid_velocity(dt)
     G2P(dt)
-    update_pos(dt)
 
-def main():
+@ti.kernel
+def calculate_err(time:ti.f32):
+    err_num=0.0
+    err_den=0.0
+    amp_num=0.0
+    amp_den=0.0
+    residual_num=0.0
+    decay=ti.exp(-2.0*4*PI*PI*MU/RHO0*time)
+    for i in range(NUM_PARTICLES):
+        phi=velocity_exact(particle_pos[i])
+        v0=phi*decay
+        v1=particle_vel[i]
+        particle_exact_vel[i]=v0
+        diff=v1-v0
+        err_num+=diff.dot(diff)
+        err_den+=v0.dot(v0)
+        amp_num+=v1.dot(phi)
+        amp_den+=phi.dot(phi)
+    L2[None]=ti.sqrt(err_num/ti.max(err_den,1e-12))
+    amp[None]=amp_num/ti.max(amp_den,1e-12)
+    for i in range(NUM_PARTICLES):
+        phi=velocity_exact(particle_pos[i])
+        diff=particle_vel[i]-amp[None]*phi
+        residual_num+=diff.dot(diff)
+    residual[None]=ti.sqrt(residual_num/ti.max(amp[None]*amp[None]*amp_den,1e-12))
+
+def draw_LIC():
     init()
     load_noise_texture()
-    gui=ti.GUI('liquid_experiment',(LIC_RES,LIC_RES))
+    gui=ti.GUI('APIC_IDP_pos_LIC',(LIC_RES,LIC_RES))
     frame=0
     while gui.running:
-        for _ in range(2):
-            simulation_substep(DT)
+        for _ in range(SUBSTEP):
+            simulation_substep(DT/SUBSTEP)
+            update_pos_idp(DT/SUBSTEP)
         render_lic()
         gui.set_image(lic_image)
         gui.text(f'frame {frame}',pos=(0.02,0.96),color=0xFFFFFF)
         gui.show()
         frame+=1
+
+
+def draw_particle():
+    init()
+    gui=ti.GUI('APIC_IDP_pos_particles',(LIC_RES,LIC_RES))
+    frame=0
+    while gui.running:
+        for _ in range(SUBSTEP):
+            simulation_substep(DT/SUBSTEP)
+            update_pos_idp(DT/SUBSTEP)
+        gui.clear(0x000000)
+        gui.circles(particle_pos.to_numpy(),radius=1,color=0x66CCFF)
+        gui.text(f'frame {frame}',pos=(0.02,0.96),color=0xFFFFFF)
+        gui.show()
+        frame+=1
+        
+def main():
+    init()
+    frame=0
+    with open(f"data/APIC_IDP_pos.csv",'w') as f:
+        f.write("time,vel_L2,rho_avg,rho_L2,amp,residual\n")
+        while frame<100:
+            for _ in range(SUBSTEP-1):
+                simulation_substep(DT/SUBSTEP)
+                update_pos_idp(DT/SUBSTEP)
+            frame+=1
+            simulation_substep(DT/SUBSTEP)
+            calculate_err(float(frame)*DT)
+            update_pos_idp(DT/SUBSTEP)
+            print(f"{float(frame)*DT} {L2[None]} {rho_avg[None]} {grid_rho_L2[None]} {amp[None]} {residual[None]}")
+            f.write(f"{float(frame)*DT},{L2[None]},{rho_avg[None]},{grid_rho_L2[None]},{amp[None]},{residual[None]}\n")
 
 if __name__=='__main__':
     main()
